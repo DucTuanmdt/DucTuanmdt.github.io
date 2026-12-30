@@ -1,7 +1,7 @@
 import { Room } from './room'
 export { Room }
 
-export interface Env { ROOMS: DurableObjectNamespace<Room>; ALLOWED_ORIGINS: string }
+export interface Env { ROOMS: DurableObjectNamespace<Room>; ALLOWED_ORIGINS: string; /** Chỉ dùng khi test: 0.1 = đồng hồ chạy nhanh gấp 10 */ TIME_SCALE?: string }
 
 const LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 const newCode = () => Array.from(crypto.getRandomValues(new Uint32Array(5)), (n) => LETTERS[n % LETTERS.length]).join('')

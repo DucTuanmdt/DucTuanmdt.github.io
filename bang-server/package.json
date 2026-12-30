@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "sync": "rm -rf src/game && mkdir src/game && cp ../src/game/types.ts ../src/game/data.ts ../src/game/rules.ts ../src/game/engine.ts ../src/game/bot.ts src/game/",
+    "sync": "rm -rf src/game && mkdir src/game && cp ../src/game/types.ts ../src/game/data.ts ../src/game/rules.ts ../src/game/engine.ts ../src/game/bot.ts ../src/game/timing.ts src/game/",
     "dev": "wrangler dev --port 8787",
     "check": "tsc --noEmit",
     "deploy": "wrangler deploy"

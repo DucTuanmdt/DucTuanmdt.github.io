@@ -3,19 +3,32 @@ import { DEFAULT_SPEED, SPEEDS, botAct, botDelay } from './game/bot'
 import { RuleError, apply, newGame } from './game/engine'
 import { viewFor, waitingFor } from './game/rules'
 import type { Action, State } from './game/types'
+import { DEFAULT_TIMER, MAX_MISS, OFFLINE_S, PICK_S, REACT_S, TIMERS, TURN_S } from './game/timing'
 import type { Env } from './index'
 
-interface Seat { token: string; name: string; bot: boolean }
-interface Data { code: string; owner: string; seats: Seat[]; game: State | null; step: number; touched: number; speed?: number }
+interface Seat {
+  token: string
+  name: string
+  bot: boolean
+  /** Bot đang đánh thay vì người này vắng mặt */
+  away?: boolean
+  /** Số lần hết giờ liên tiếp */
+  miss?: number
+}
+/** Đồng hồ của người đang được chờ. `key` đổi nghĩa là tình huống đã khác và phải tính giờ lại. */
+interface Clock { key: string; step: number; end: number; total: number }
+interface Data { code: string; owner: string; seats: Seat[]; game: State | null; step: number; touched: number; speed?: number; timer?: number; clock?: Clock | null }
 type FromClient =
   | { t: 'hello'; token: string; name: string }
   | { t: 'act'; act: Action; step: number }
-  | { t: 'bot' } | { t: 'kick'; i: number } | { t: 'start' } | { t: 'lobby' } | { t: 'nudge' } | { t: 'speed'; i: number } | { t: 'bye' }
+  | { t: 'bot' } | { t: 'kick'; i: number } | { t: 'start' } | { t: 'lobby' } | { t: 'nudge' } | { t: 'speed'; i: number } | { t: 'timer'; i: number } | { t: 'back' } | { t: 'bye' }
 
 const MAX_SEATS = 7
 const MAX_SOCKETS = 14
 const MAX_BYTES = 4096
 const MAX_PER_10S = 40
+/** Bù độ trễ mạng: đồng hồ trên máy người chơi về 0 rồi server mới ra tay */
+const GRACE_MS = 700
 const IDLE_MS = 6 * 3600_000
 const BOT_NAMES = ['Tèo', 'Tí', 'Bưởi', 'Mận', 'Sửu', 'Lúa']
 const cleanName = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, 14)
@@ -86,12 +99,19 @@ export class Room extends DurableObject<Env> {
       // Bản gửi lại của hành động đã xử lý (vừa rớt mạng): chỉ gửi lại kết quả
       const done = d.game.phase === 'pick' ? !!d.game.players[me].char : m.step !== d.step
       if (done) this.snap(me)
-      else await this.perform(me, m.act, no)
+      else await this.perform(me, m.act, no, true)
+      return
+    }
+    if (m.t === 'back') {
+      this.present(d.seats[me])
+      await this.sync()
       return
     }
     if (m.t === 'bye') {
       ws.serializeAttachment('')
       if (!d.game) d.seats.splice(me, 1)
+      // Chủ động thoát giữa ván: bot đánh thay luôn, khỏi bắt cả bàn chờ
+      else d.seats[me].away = true
       ws.close(1000, 'bye')
       await this.sync()
       return
@@ -110,6 +130,7 @@ export class Room extends DurableObject<Env> {
         const j = random(i + 1)
         ;[d.seats[i], d.seats[j]] = [d.seats[j], d.seats[i]]
       }
+      d.seats.forEach((s) => this.present(s))
       d.game = newGame(d.seats.map((s) => s.name), random(2 ** 31))
       d.step++
     } else if (m.t === 'lobby' && d.game?.phase === 'over') {
@@ -117,6 +138,8 @@ export class Room extends DurableObject<Env> {
       d.step++
     } else if (m.t === 'speed' && Number.isInteger(m.i) && SPEEDS[m.i]) {
       d.speed = m.i
+    } else if (m.t === 'timer' && Number.isInteger(m.i) && TIMERS[m.i]) {
+      d.timer = m.i
     } else if (m.t === 'nudge' && d.game) {
       const i = waitingFor(d.game)[0]
       if (i !== undefined) await this.perform(i, botAct(viewFor(d.game, i), i), no)
@@ -151,12 +174,15 @@ export class Room extends DurableObject<Env> {
     if (old) { old.serializeAttachment(''); try { old.close(4001, 'replaced') } catch { /* đã đóng */ } }
     if (!d.owner || d.owner === s.token) d.owner = token
     s.token = token
+    this.present(s)
     ws.serializeAttachment(token)
     await this.sync()
   }
 
   /* ---------- ván đấu ---------- */
-  private async perform(i: number, a: Action, onError: (why: string) => void) {
+  private present(s: Seat) { s.away = false; s.miss = 0 }
+
+  private async perform(i: number, a: Action, onError: (why: string) => void, byHuman = false) {
     const d = this.data!
     try {
       d.game = apply(d.game!, i, a)
@@ -164,6 +190,7 @@ export class Room extends DurableObject<Env> {
       onError(e instanceof RuleError ? e.message : 'Hành động không hợp lệ.')
       return
     }
+    if (byHuman) this.present(d.seats[i])
     d.step++
     await this.sync()
   }
@@ -182,8 +209,10 @@ export class Room extends DurableObject<Env> {
     this.send(ws, {
       t: 'snap',
       snap: {
-        code: d.code, me, host: this.hostIndex(gone), rev: d.touched, step: d.step, speed: d.speed ?? DEFAULT_SPEED,
-        seats: d.seats.map((s) => ({ name: s.name, bot: s.bot, online: s.bot || !!this.socketOf(s.token, gone) })),
+        code: d.code, me, host: this.hostIndex(gone), rev: d.touched, step: d.step, speed: d.speed ?? DEFAULT_SPEED, timer: d.timer ?? DEFAULT_TIMER,
+        // Gửi số giây còn lại chứ không gửi giờ kết thúc, vì đồng hồ mỗi máy có thể lệch nhau
+        left: d.clock ? Math.max(0, d.clock.end - Date.now()) : null, total: d.clock?.total,
+        seats: d.seats.map((s) => ({ name: s.name, bot: s.bot, online: s.bot || !!this.socketOf(s.token, gone), away: !!s.away })),
         view: d.game && viewFor(d.game, me),
       },
     })
@@ -194,6 +223,7 @@ export class Room extends DurableObject<Env> {
     const d = this.data!
     if (!d.game && !d.seats.some((s) => !s.bot)) { await this.destroy(); return }
     d.touched = Math.max(d.touched + 1, Date.now())
+    this.wind(gone)
     await this.save(gone)
     d.seats.forEach((s, i) => { if (!s.bot) this.snap(i, gone) })
   }
@@ -201,23 +231,60 @@ export class Room extends DurableObject<Env> {
     await this.ctx.storage.put('room', this.data)
     await this.ctx.storage.setAlarm(Date.now() + this.delay(gone))
   }
+  /** Người đang được chờ mà bot phải đánh: bot thật, hoặc người chơi đang vắng mặt. */
   private botTurn(): number | undefined {
     const d = this.data
-    return d?.game ? waitingFor(d.game).find((i) => d.seats[i].bot) : undefined
+    return d?.game ? waitingFor(d.game).find((i) => d.seats[i].bot || d.seats[i].away) : undefined
   }
-  /** Bot chỉ chơi khi có người xem, để không tốn hạn mức cho phòng trống. */
+  /** Không còn ai kết nối thì ván tạm dừng, vừa để chờ họ vừa đỡ tốn hạn mức. */
+  private watched(gone?: WebSocket) { return this.data!.seats.some((s) => !s.bot && !!this.socketOf(s.token, gone)) }
+
+  /** Lên dây đồng hồ cho người đang được chờ. */
+  private wind(gone?: WebSocket) {
+    const d = this.data!
+    const timer = d.timer ?? DEFAULT_TIMER
+    const wait = d.game ? waitingFor(d.game) : []
+    if (!timer || !wait.length || !this.watched(gone) || this.botTurn() !== undefined && d.game!.phase !== 'pick') { d.clock = null; return }
+    const ms = (sec: number) => sec * 1000 * Number(this.env.TIME_SCALE ?? 1)
+    const now = Date.now()
+    if (d.game!.phase === 'pick') {
+      // Cả bàn chọn cùng lúc nên dùng chung một đồng hồ
+      const key = `pick|${timer}`
+      if (d.clock?.key !== key) d.clock = { key, step: d.step, end: now + ms(PICK_S[timer]), total: ms(PICK_S[timer]) }
+      return
+    }
+    const online = !!this.socketOf(d.seats[wait[0]].token, gone)
+    const key = `${d.step}|${wait[0]}|${timer}|${online}`
+    if (d.clock?.key === key) return
+    const full = ms(d.game!.stack.at(-1)!.t === 'play' ? TURN_S[timer] : REACT_S[timer])
+    if (online) { d.clock = { key, step: d.step, end: now + full, total: full }; return }
+    // Vừa rớt mạng giữa lúc đang đếm: không được chờ lâu hơn phần giờ còn lại, nhưng vẫn cho vài giây để nối lại
+    const left = d.clock?.step === d.step ? Math.max(ms(8), Math.min(d.clock.end - now, ms(OFFLINE_S))) : ms(OFFLINE_S)
+    d.clock = { key, step: d.step, end: now + left, total: ms(OFFLINE_S) }
+  }
+
+  /** Bao lâu nữa thì phòng cần tự làm gì đó. */
   private delay(gone?: WebSocket) {
-    const watched = this.data!.seats.some((s) => !s.bot && this.socketOf(s.token, gone))
-    if (watched && this.botTurn() !== undefined) return botDelay(this.data!.game!, this.data!.speed)
-    return IDLE_MS
+    const d = this.data!
+    if (!this.watched(gone)) return IDLE_MS
+    if (this.botTurn() !== undefined) return botDelay(d.game!, d.speed)
+    return d.clock ? Math.max(0, d.clock.end + GRACE_MS - Date.now()) : IDLE_MS
   }
   async alarm() {
     const d = this.data
     if (!d) return
-    const i = this.botTurn()
-    if (i !== undefined && this.delay() < IDLE_MS) await this.perform(i, botAct(viewFor(d.game!, i), i), (why) => console.error('bot', why))
+    const watched = this.watched()
+    let i = watched ? this.botTurn() : undefined
+    if (i === undefined && watched && d.game && d.clock && Date.now() >= d.clock.end) {
+      // Hết giờ
+      i = waitingFor(d.game)[0]
+      const s = d.seats[i]
+      if (d.game.phase === 'play') s.miss = (s.miss ?? 0) + 1
+      if (!this.socketOf(s.token) || (s.miss ?? 0) >= MAX_MISS) s.away = true
+    }
+    if (i !== undefined) await this.perform(i, botAct(viewFor(d.game!, i), i), (why) => console.error('bot', why))
     else if (Date.now() - d.touched >= IDLE_MS - 1000) await this.destroy()
-    else await this.ctx.storage.setAlarm(d.touched + IDLE_MS)
+    else await this.ctx.storage.setAlarm(Date.now() + Math.min(this.delay(), Math.max(1000, d.touched + IDLE_MS - Date.now())))
   }
   /** Phòng bỏ trống hoặc 6 giờ không ai động tới: xoá sạch dữ liệu. */
   private async destroy() {
