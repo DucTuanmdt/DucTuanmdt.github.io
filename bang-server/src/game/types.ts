@@ -39,7 +39,14 @@ export type Task =
 
 export type Winner = 'law' | 'outlaw' | 'renegade'
 
+/** Tín hiệu âm thanh kèm theo một diễn biến. Engine chỉ báo "có chuyện gì", UI tự chọn tiếng. */
+export type Cue =
+  | 'shot' | 'gatling' | 'dodge' | 'hit' | 'dead' | 'barrel' | 'flip' | 'draw' | 'discard' | 'shuffle' | 'beer' | 'saloon' | 'panic' | 'cat'
+  | 'duel' | 'store' | 'indians' | 'horse' | 'train' | 'gun' | 'gear' | 'jail' | 'free' | 'fuse' | 'boom'
+
 export interface State {
+  /** Các tín hiệu gần nhất, `n` tăng dần (ván lưu từ bản cũ có thể chưa có) */
+  cues?: { n: number; c: Cue }[]
   seed: number
   phase: 'pick' | 'play' | 'over'
   players: Player[]
