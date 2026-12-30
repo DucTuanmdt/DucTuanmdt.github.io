@@ -1,0 +1,227 @@
+import { DurableObject } from 'cloudflare:workers'
+import { botAct } from './game/bot'
+import { RuleError, apply, newGame } from './game/engine'
+import { viewFor, waitingFor } from './game/rules'
+import type { Action, State } from './game/types'
+import type { Env } from './index'
+
+interface Seat { token: string; name: string; bot: boolean }
+interface Data { code: string; owner: string; seats: Seat[]; game: State | null; step: number; touched: number }
+type FromClient =
+  | { t: 'hello'; token: string; name: string }
+  | { t: 'act'; act: Action; step: number }
+  | { t: 'bot' } | { t: 'kick'; i: number } | { t: 'start' } | { t: 'lobby' } | { t: 'nudge' } | { t: 'bye' }
+
+const MAX_SEATS = 7
+const MAX_SOCKETS = 14
+const MAX_BYTES = 4096
+const MAX_PER_10S = 40
+const IDLE_MS = 6 * 3600_000
+const BOT_NAMES = ['Tèo', 'Tí', 'Bưởi', 'Mận', 'Sửu', 'Lúa']
+const cleanName = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, 14)
+const random = (n: number) => crypto.getRandomValues(new Uint32Array(1))[0] % n
+
+/**
+ * Một phòng chơi. Giữ state thật của ván, kiểm tra luật và chỉ gửi cho mỗi người phần họ được thấy.
+ * Dùng WebSocket Hibernation: không ai làm gì thì object ngủ và không tính thời gian chạy,
+ * nên mọi thứ cần nhớ đều nằm trong storage, không nằm trong biến.
+ */
+export class Room extends DurableObject<Env> {
+  private data: Data | null = null
+  private rate = new WeakMap<WebSocket, { from: number; n: number }>()
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    void ctx.blockConcurrencyWhile(async () => { this.data = (await ctx.storage.get<Data>('room')) ?? null })
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
+  }
+
+  /** Worker gọi khi tạo phòng. false = mã này đang có người dùng. */
+  async create(code: string): Promise<boolean> {
+    if (this.data) return false
+    this.data = { code, owner: '', seats: [], game: null, step: 0, touched: Date.now() }
+    await this.save()
+    return true
+  }
+
+  async fetch(): Promise<Response> {
+    if (this.ctx.getWebSockets().length >= MAX_SOCKETS) return new Response('Phòng quá đông', { status: 429 })
+    const { 0: client, 1: server } = new WebSocketPair()
+    this.ctx.acceptWebSocket(server)
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  /* ---------- kết nối ---------- */
+  private tokenOf = (ws: WebSocket) => (ws.deserializeAttachment() as string | null) ?? ''
+  private socketOf(token: string, except?: WebSocket) {
+    return this.ctx.getWebSockets().find((w) => w !== except && w.readyState === WebSocket.OPEN && this.tokenOf(w) === token)
+  }
+  private send(ws: WebSocket | undefined, m: unknown) { try { ws?.send(JSON.stringify(m)) } catch { /* vừa đóng */ } }
+  private reject(ws: WebSocket, why: string) {
+    this.send(ws, { t: 'no', final: true, why })
+    ws.serializeAttachment('')
+    try { ws.close(4000, 'rejected') } catch { /* đã đóng */ }
+  }
+
+  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
+    if (typeof raw !== 'string' || raw.length > MAX_BYTES) { ws.close(1009, 'too big'); return }
+    const now = Date.now()
+    const r = this.rate.get(ws)
+    if (!r || now - r.from > 10_000) this.rate.set(ws, { from: now, n: 1 })
+    else if (++r.n > MAX_PER_10S) { ws.close(1008, 'too fast'); return }
+
+    let m: FromClient
+    try { m = JSON.parse(raw) as FromClient } catch { return }
+    const d = this.data
+    if (!d) { this.reject(ws, 'Không tìm thấy phòng này. Kiểm tra lại mã, hoặc tạo phòng mới.'); return }
+    if (m?.t === 'hello') { await this.join(ws, String(m.token), cleanName(m.name)); return }
+
+    const token = this.tokenOf(ws)
+    const me = token ? d.seats.findIndex((s) => s.token === token) : -1
+    if (me < 0) return
+    const no = (why: string) => this.send(ws, { t: 'no', why })
+
+    if (m.t === 'act') {
+      if (!d.game) return
+      // Bản gửi lại của hành động đã xử lý (vừa rớt mạng): chỉ gửi lại kết quả
+      const done = d.game.phase === 'pick' ? !!d.game.players[me].char : m.step !== d.step
+      if (done) this.snap(me)
+      else await this.perform(me, m.act, no)
+      return
+    }
+    if (m.t === 'bye') {
+      ws.serializeAttachment('')
+      if (!d.game) d.seats.splice(me, 1)
+      ws.close(1000, 'bye')
+      await this.sync()
+      return
+    }
+    // Phần còn lại là quyền của trưởng phòng
+    if (me !== this.hostIndex()) return
+    if (m.t === 'bot' && !d.game && d.seats.length < MAX_SEATS) {
+      const base = BOT_NAMES.find((n) => !d.seats.some((s) => s.name === `${n} (bot)`)) ?? 'Bot'
+      d.seats.push({ token: `bot-${crypto.randomUUID()}`, name: `${base} (bot)`, bot: true })
+    } else if (m.t === 'kick' && !d.game && Number.isInteger(m.i) && m.i !== me && d.seats[m.i]) {
+      const [s] = d.seats.splice(m.i, 1)
+      const other = this.socketOf(s.token)
+      if (other) this.reject(other, 'Trưởng phòng đã mời bạn ra.')
+    } else if (m.t === 'start' && d.seats.length >= 4 && (!d.game || d.game.phase === 'over')) {
+      for (let i = d.seats.length - 1; i > 0; i--) {
+        const j = random(i + 1)
+        ;[d.seats[i], d.seats[j]] = [d.seats[j], d.seats[i]]
+      }
+      d.game = newGame(d.seats.map((s) => s.name), random(2 ** 31))
+      d.step++
+    } else if (m.t === 'lobby' && d.game?.phase === 'over') {
+      d.game = null
+      d.step++
+    } else if (m.t === 'nudge' && d.game) {
+      const i = waitingFor(d.game)[0]
+      if (i !== undefined) await this.perform(i, botAct(viewFor(d.game, i), i), no)
+      return
+    } else return
+    await this.sync()
+  }
+
+  async webSocketClose(ws: WebSocket) { await this.gone(ws) }
+  async webSocketError(ws: WebSocket) { await this.gone(ws) }
+  private async gone(ws: WebSocket) {
+    const token = this.tokenOf(ws)
+    // Người chơi đã nối lại bằng socket mới thì không có gì thay đổi
+    if (this.data && token && !this.socketOf(token, ws)) await this.sync(ws)
+  }
+
+  private async join(ws: WebSocket, token: string, name: string) {
+    const d = this.data!
+    if (!/^[\w-]{16,64}$/.test(token) || token.startsWith('bot-')) return
+    let s = d.seats.find((x) => x.token === token)
+    // Đóng tab hoặc đổi máy nên mất token: nhận lại đúng ghế đang vắng nếu trùng tên
+    s ??= d.seats.find((x) => !x.bot && !this.socketOf(x.token) && x.name.toLowerCase() === name.toLowerCase())
+    if (!s) {
+      if (d.game) { this.reject(ws, 'Ván đang chơi rồi. Nếu bạn bị rớt mạng, hãy nhập đúng tên cũ để vào lại.'); return }
+      if (d.seats.length >= MAX_SEATS) { this.reject(ws, 'Phòng đã đủ 7 người.'); return }
+      let n = name || 'Khách'
+      for (let i = 2; d.seats.some((x) => x.name.toLowerCase() === n.toLowerCase()); i++) n = `${name || 'Khách'} ${i}`
+      s = { token, name: n, bot: false }
+      d.seats.push(s)
+    }
+    const old = this.socketOf(s.token, ws)
+    if (old) { old.serializeAttachment(''); try { old.close(4001, 'replaced') } catch { /* đã đóng */ } }
+    if (!d.owner || d.owner === s.token) d.owner = token
+    s.token = token
+    ws.serializeAttachment(token)
+    await this.sync()
+  }
+
+  /* ---------- ván đấu ---------- */
+  private async perform(i: number, a: Action, onError: (why: string) => void) {
+    const d = this.data!
+    try {
+      d.game = apply(d.game!, i, a)
+    } catch (e) {
+      onError(e instanceof RuleError ? e.message : 'Hành động không hợp lệ.')
+      return
+    }
+    d.step++
+    await this.sync()
+  }
+
+  /** Người tạo phòng; nếu họ vắng thì người đầu tiên đang có mặt tạm giữ quyền. */
+  private hostIndex(gone?: WebSocket): number {
+    const { seats, owner } = this.data!
+    const here = (s: Seat) => !s.bot && !!this.socketOf(s.token, gone)
+    const i = seats.findIndex((s) => s.token === owner && here(s))
+    return i >= 0 ? i : seats.findIndex(here)
+  }
+  private snap(me: number, gone?: WebSocket) {
+    const d = this.data!
+    const ws = this.socketOf(d.seats[me].token, gone)
+    if (!ws) return
+    this.send(ws, {
+      t: 'snap',
+      snap: {
+        code: d.code, me, host: this.hostIndex(gone), rev: d.touched, step: d.step,
+        seats: d.seats.map((s) => ({ name: s.name, bot: s.bot, online: s.bot || !!this.socketOf(s.token, gone) })),
+        view: d.game && viewFor(d.game, me),
+      },
+    })
+  }
+
+  /** Lưu, gửi cho mọi người, rồi hẹn giờ việc kế tiếp. */
+  private async sync(gone?: WebSocket) {
+    const d = this.data!
+    if (!d.game && !d.seats.some((s) => !s.bot)) { await this.destroy(); return }
+    d.touched = Math.max(d.touched + 1, Date.now())
+    await this.save(gone)
+    d.seats.forEach((s, i) => { if (!s.bot) this.snap(i, gone) })
+  }
+  private async save(gone?: WebSocket) {
+    await this.ctx.storage.put('room', this.data)
+    await this.ctx.storage.setAlarm(Date.now() + this.delay(gone))
+  }
+  private botTurn(): number | undefined {
+    const d = this.data
+    return d?.game ? waitingFor(d.game).find((i) => d.seats[i].bot) : undefined
+  }
+  /** Bot chỉ chơi khi có người xem, để không tốn hạn mức cho phòng trống. */
+  private delay(gone?: WebSocket) {
+    const watched = this.data!.seats.some((s) => !s.bot && this.socketOf(s.token, gone))
+    if (watched && this.botTurn() !== undefined) return this.data!.game!.phase === 'pick' ? 200 : 1300
+    return IDLE_MS
+  }
+  async alarm() {
+    const d = this.data
+    if (!d) return
+    const i = this.botTurn()
+    if (i !== undefined && this.delay() < IDLE_MS) await this.perform(i, botAct(viewFor(d.game!, i), i), (why) => console.error('bot', why))
+    else if (Date.now() - d.touched >= IDLE_MS - 1000) await this.destroy()
+    else await this.ctx.storage.setAlarm(d.touched + IDLE_MS)
+  }
+  /** Phòng bỏ trống hoặc 6 giờ không ai động tới: xoá sạch dữ liệu. */
+  private async destroy() {
+    this.data = null
+    for (const w of this.ctx.getWebSockets()) this.reject(w, 'Phòng đã đóng vì không còn ai chơi.')
+    await this.ctx.storage.deleteAlarm()
+    await this.ctx.storage.deleteAll()
+  }
+}
