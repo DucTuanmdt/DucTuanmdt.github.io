@@ -1,16 +1,16 @@
 import { DurableObject } from 'cloudflare:workers'
-import { botAct } from './game/bot'
+import { DEFAULT_SPEED, SPEEDS, botAct, botDelay } from './game/bot'
 import { RuleError, apply, newGame } from './game/engine'
 import { viewFor, waitingFor } from './game/rules'
 import type { Action, State } from './game/types'
 import type { Env } from './index'
 
 interface Seat { token: string; name: string; bot: boolean }
-interface Data { code: string; owner: string; seats: Seat[]; game: State | null; step: number; touched: number }
+interface Data { code: string; owner: string; seats: Seat[]; game: State | null; step: number; touched: number; speed?: number }
 type FromClient =
   | { t: 'hello'; token: string; name: string }
   | { t: 'act'; act: Action; step: number }
-  | { t: 'bot' } | { t: 'kick'; i: number } | { t: 'start' } | { t: 'lobby' } | { t: 'nudge' } | { t: 'bye' }
+  | { t: 'bot' } | { t: 'kick'; i: number } | { t: 'start' } | { t: 'lobby' } | { t: 'nudge' } | { t: 'speed'; i: number } | { t: 'bye' }
 
 const MAX_SEATS = 7
 const MAX_SOCKETS = 14
@@ -115,6 +115,8 @@ export class Room extends DurableObject<Env> {
     } else if (m.t === 'lobby' && d.game?.phase === 'over') {
       d.game = null
       d.step++
+    } else if (m.t === 'speed' && Number.isInteger(m.i) && SPEEDS[m.i]) {
+      d.speed = m.i
     } else if (m.t === 'nudge' && d.game) {
       const i = waitingFor(d.game)[0]
       if (i !== undefined) await this.perform(i, botAct(viewFor(d.game, i), i), no)
@@ -180,7 +182,7 @@ export class Room extends DurableObject<Env> {
     this.send(ws, {
       t: 'snap',
       snap: {
-        code: d.code, me, host: this.hostIndex(gone), rev: d.touched, step: d.step,
+        code: d.code, me, host: this.hostIndex(gone), rev: d.touched, step: d.step, speed: d.speed ?? DEFAULT_SPEED,
         seats: d.seats.map((s) => ({ name: s.name, bot: s.bot, online: s.bot || !!this.socketOf(s.token, gone) })),
         view: d.game && viewFor(d.game, me),
       },
@@ -206,7 +208,7 @@ export class Room extends DurableObject<Env> {
   /** Bot chỉ chơi khi có người xem, để không tốn hạn mức cho phòng trống. */
   private delay(gone?: WebSocket) {
     const watched = this.data!.seats.some((s) => !s.bot && this.socketOf(s.token, gone))
-    if (watched && this.botTurn() !== undefined) return this.data!.game!.phase === 'pick' ? 200 : 1300
+    if (watched && this.botTurn() !== undefined) return botDelay(this.data!.game!, this.data!.speed)
     return IDLE_MS
   }
   async alarm() {

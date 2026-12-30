@@ -3,6 +3,16 @@ import { CARDS } from './data'
 import { alive, distance, freeShots, gunOf, handSize, isDodge, isShot, rangeOf, targetsOf, whyNot } from './rules'
 import type { Action, Card, Kind, Player, State } from './types'
 
+export const SPEEDS = ['Chậm', 'Vừa', 'Nhanh'] as const
+export const DEFAULT_SPEED = 1
+/** Bot nghỉ bao lâu trước khi đánh, để người chơi kịp nhìn nước vừa rồi. */
+export function botDelay(s: State, speed: number = DEFAULT_SPEED): number {
+  if (s.phase === 'pick') return 300
+  const t = s.stack.at(-1)?.t
+  const own = t === 'play' || t === 'draw' || t === 'discard'
+  return Math.round((own ? 2600 : 1800) * ([1.6, 1, 0.45][speed] ?? 1))
+}
+
 const VALUE: Record<Kind, number> = {
   missed: 8, beer: 9, bang: 6, barrel: 7, mustang: 7, scope: 6, train: 10, stage: 9, panic: 7, cat: 6, duel: 6, gatling: 7,
   ambush: 6, store: 5, saloon: 4, jail: 5, dynamite: 2, gun1: 6, gun2: 4, gun3: 5, gun4: 5, gun5: 6,
