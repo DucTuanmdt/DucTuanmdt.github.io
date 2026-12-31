@@ -1,16 +1,23 @@
 /** Bot chỉ nhận view đã che (giống hệt người thật), nên không thể "nhìn bài". */
 import { CARDS } from './data'
-import { alive, distance, freeShots, gunOf, handSize, isDodge, isShot, rangeOf, targetsOf, whyNot } from './rules'
+import { alive, beatOf, distance, type Beat, freeShots, gunOf, handSize, isDodge, isShot, rangeOf, targetsOf, whyNot } from './rules'
 import type { Action, Card, Kind, Player, State } from './types'
 
 export const SPEEDS = ['Chậm', 'Vừa', 'Nhanh'] as const
 export const DEFAULT_SPEED = 1
 /** Bot nghỉ bao lâu trước khi đánh, để người chơi kịp nhìn nước vừa rồi. */
+const PACE = [1.6, 1, 0.45]
+/** Nhịp nghỉ dài bao lâu. `self` = có người thật đang ngồi đó và có thể tự bấm. */
+export function beatMs(beat: Beat, self: boolean, speed: number = DEFAULT_SPEED): number {
+  if (beat === 'show') return 2300
+  if (self) return 5000
+  return Math.round((beat === 'draw' ? 1200 : 1500) * Math.max(0.6, PACE[speed] ?? 1))
+}
 export function botDelay(s: State, speed: number = DEFAULT_SPEED): number {
   if (s.phase === 'pick') return 300
   const t = s.stack.at(-1)?.t
   const own = t === 'play' || t === 'draw' || t === 'discard'
-  return Math.round((own ? 2600 : 1800) * ([1.6, 1, 0.45][speed] ?? 1))
+  return Math.round((own ? 2600 : 1800) * (PACE[speed] ?? 1))
 }
 
 const VALUE: Record<Kind, number> = {
@@ -36,6 +43,7 @@ function hate(v: State, me: Player, q: Player): number {
 export function botAct(v: State, pid: number, rnd: () => number = Math.random): Action {
   const me = v.players[pid]
   if (v.phase === 'pick') return { a: 'pick', char: me.options[Math.floor(rnd() * me.options.length)] }
+  if (beatOf(v)) return { a: 'go' }
   const t = v.stack.at(-1)!
   const best = (cs: Card[]) => [...cs].sort((a, b) => VALUE[b.kind] - VALUE[a.kind])
   const worst = (cs: Card[]) => best(cs).reverse()

@@ -35,7 +35,7 @@ export type Task =
   | { t: 'duel'; p: number; other: number; starter: number }
   | { t: 'store'; p: number; cards: Card[]; order: number[] }
   | { t: 'dying'; p: number; n: number; src: number | null }
-  | { t: 'check'; p: number; why: 'dynamite' | 'jail' | 'barrel'; cards?: Card[] }
+  | { t: 'check'; p: number; why: 'dynamite' | 'jail' | 'barrel'; cards?: Card[]; /** Lá phán xét đã lật, đang cho cả bàn xem */ shown?: Card; good?: boolean }
 
 export type Winner = 'law' | 'outlaw' | 'renegade'
 
@@ -43,10 +43,14 @@ export type Winner = 'law' | 'outlaw' | 'renegade'
 export type Cue =
   | 'shot' | 'gatling' | 'dodge' | 'hit' | 'dead' | 'barrel' | 'flip' | 'draw' | 'discard' | 'shuffle' | 'beer' | 'saloon' | 'panic' | 'cat'
   | 'duel' | 'store' | 'indians' | 'horse' | 'train' | 'gun' | 'gear' | 'jail' | 'free' | 'fuse' | 'boom'
+  | 'suspense' | 'good' | 'bad'
+
+/** `a` người gây ra, `b` người chịu, `x` số lượng (máu, lá), `k` lá bài liên quan */
+export interface CueEvent { n: number; c: Cue; a?: number; b?: number; x?: number; k?: Kind }
 
 export interface State {
   /** Các tín hiệu gần nhất, `n` tăng dần (ván lưu từ bản cũ có thể chưa có) */
-  cues?: { n: number; c: Cue }[]
+  cues?: CueEvent[]
   seed: number
   phase: 'pick' | 'play' | 'over'
   players: Player[]
@@ -75,3 +79,5 @@ export type Action =
   | { a: 'keep'; cards: number[] }
   | { a: 'choose'; card: number }
   | { a: 'heal'; cards: number[] }
+  /** Rút bài đầu lượt, hoặc lật lá phán xét */
+  | { a: 'go' }

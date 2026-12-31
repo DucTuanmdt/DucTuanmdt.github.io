@@ -65,12 +65,29 @@ export function targetsOf(s: State, pid: number, c: Card): number[] {
     .map((q) => q.id)
 }
 
+/**
+ * Nhịp nghỉ: việc không cần ai quyết định, chỉ dừng lại cho cả bàn kịp nhìn.
+ * 'draw' rút bài đầu lượt, 'flip' sắp lật lá phán xét, 'show' đã lật và đang cho xem kết quả.
+ */
+export type Beat = 'draw' | 'flip' | 'show'
+export function beatOf(s: State): Beat | null {
+  if (s.phase !== 'play') return null
+  const t = s.stack.at(-1)
+  if (t?.t === 'check') return t.shown ? 'show' : t.cards ? null : 'flip'
+  if (t?.t !== 'draw') return null
+  const p = s.players[t.p]
+  if (p.char === 'seer') return null
+  if (p.char === 'scrap' && s.discard.length) return null
+  if (p.char === 'pickpocket' && s.players.some((q) => q.id !== p.id && q.alive && handSize(q) > 0)) return null
+  return 'draw'
+}
+
 /** Những người đang cần ra quyết định. */
 export function waitingFor(s: State): number[] {
   if (s.phase === 'pick') return s.players.filter((p) => !p.char).map((p) => p.id)
   if (s.phase === 'over') return []
   const t = s.stack.at(-1)
-  if (!t) return []
+  if (!t || (t.t === 'check' && t.shown)) return []
   return [t.t === 'store' ? t.order[0] : t.p]
 }
 

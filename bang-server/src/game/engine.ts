@@ -1,6 +1,6 @@
 import { CARDS, CHARS, ROLES, ROLE_SETS, SUIT, cardText, makeDeck, rankText } from './data'
-import { alive, freeShots, gunOf, has, isDodge, isRed, isShot, needsTarget, targetsOf, waitingFor, whyNot } from './rules'
-import type { Action, Card, CharId, Cue, Player, State, Task, Winner } from './types'
+import { alive, beatOf, freeShots, gunOf, has, isDodge, isRed, isShot, needsTarget, targetsOf, waitingFor, whyNot } from './rules'
+import type { Action, Card, CharId, Cue, CueEvent, Player, State, Task, Winner } from './types'
 
 export class RuleError extends Error {}
 const fail = (m: string): never => { throw new RuleError(m) }
@@ -21,15 +21,16 @@ function shuffle<T>(s: State, a: T[]): T[] {
   }
   return a
 }
-function cue(s: State, c: Cue) {
+type CueInfo = Omit<CueEvent, 'n' | 'c'>
+function cue(s: State, c: Cue, info: CueInfo = {}) {
   const q = (s.cues ??= [])
-  q.push({ n: (q.at(-1)?.n ?? 0) + 1, c })
+  q.push({ n: (q.at(-1)?.n ?? 0) + 1, c, ...info })
   if (q.length > 12) q.shift()
 }
-function say(s: State, m: string, c?: Cue) {
+function say(s: State, m: string, c?: Cue, info?: CueInfo) {
   s.log.push(m)
   if (s.log.length > 100) s.log.shift()
-  if (c) cue(s, c)
+  if (c) cue(s, c, info)
 }
 const name = (s: State, id: number) => s.players[id].name
 
@@ -101,17 +102,17 @@ function begin(s: State) {
 /* ---------- máu, chết, thắng ---------- */
 function damage(s: State, p: Player, n: number, src: number | null) {
   p.hp -= n
-  say(s, `${p.name} mất ${n} máu.`, 'hit')
+  say(s, `${p.name} mất ${n} máu.`, 'hit', { b: p.id, x: n, ...(src !== null && { a: src }) })
   if (p.hp <= 0) s.stack.push({ t: 'dying', p: p.id, n, src })
   else afterHit(s, p, n, src)
 }
 function afterHit(s: State, p: Player, n: number, src: number | null) {
-  if (p.char === 'tough') { draw(s, p, n); say(s, `${p.name} lì đòn, rút ${n} lá.`, 'draw') }
+  if (p.char === 'tough') { draw(s, p, n); say(s, `${p.name} lì đòn, rút ${n} lá.`, 'draw', { b: p.id, x: n }) }
   if (p.char === 'revenge' && src !== null && src !== p.id) {
     const q = s.players[src]
     for (let i = 0; i < n && q.hand.length; i++) {
       p.hand.push(q.hand.splice(Math.floor(rand(s) * q.hand.length), 1)[0])
-      say(s, `${p.name} trả đũa, rút 1 lá của ${q.name}.`, 'draw')
+      say(s, `${p.name} trả đũa, rút 1 lá của ${q.name}.`, 'panic', { a: p.id, b: q.id })
     }
   }
 }
@@ -124,7 +125,7 @@ function canSurvive(s: State, p: Player): boolean {
 function die(s: State, p: Player, src: number | null) {
   p.alive = false
   p.hp = 0
-  say(s, `${p.name} bị loại. Vai: ${ROLES[p.role!].name}.`, 'dead')
+  say(s, `${p.name} bị loại. Vai: ${ROLES[p.role!].name}.`, 'dead', { b: p.id })
   const loot = [...p.hand.splice(0), ...p.table.splice(0)]
   const v = s.players.find((q) => q.alive && q.char === 'vulture')
   if (v) { v.hand.push(...loot); if (loot.length) say(s, `${v.name} gom hết bài của ${p.name}.`) }
@@ -133,7 +134,7 @@ function die(s: State, p: Player, src: number | null) {
   if (checkWin(s)) return
   if (src === null || src === p.id || !s.players[src].alive) return
   const k = s.players[src]
-  if (p.role === 'outlaw') { draw(s, k, 3); say(s, `${k.name} nhận thưởng 3 lá vì hạ Cướp.`) }
+  if (p.role === 'outlaw') { draw(s, k, 3); say(s, `${k.name} nhận thưởng 3 lá vì hạ Cướp.`, 'draw', { b: k.id, x: 3 }) }
   if (p.role === 'deputy' && k.role === 'sheriff') {
     s.discard.push(...k.hand.splice(0), ...k.table.splice(0))
     say(s, `${k.name} hạ nhầm Phó cảnh sát, bỏ hết bài.`)
@@ -161,7 +162,7 @@ function run(s: State) {
     const e = s.players.find((p) => p.alive && p.char === 'empty' && !p.hand.length)
     if (e && !s.stack.some((t) => t.t === 'duel') && (s.deck.length || s.discard.length > 1)) {
       draw(s, e, 1)
-      say(s, `${e.name} trắng tay, rút 1 lá.`, 'draw')
+      say(s, `${e.name} trắng tay, rút 1 lá.`, 'draw', { b: e.id, x: 1 })
     }
     if (!step(s, s.stack.at(-1)!)) return
   }
@@ -184,10 +185,10 @@ function step(s: State, t: Task): boolean {
         s.shots = 0
         t.stage = 1
         say(s, `Đến lượt ${p.name}.`)
-        if (has(p, 'dynamite')) s.stack.push({ t: 'check', p: t.p, why: 'dynamite' })
+        if (has(p, 'dynamite')) judge(s, t.p, 'dynamite')
       } else if (t.stage === 1) {
         t.stage = 2
-        if (has(p, 'jail')) s.stack.push({ t: 'check', p: t.p, why: 'jail' })
+        if (has(p, 'jail')) judge(s, t.p, 'jail')
       } else {
         s.stack.pop()
         s.stack.push({ t: 'play', p: t.p }, { t: 'draw', p: t.p })
@@ -202,16 +203,7 @@ function step(s: State, t: Task): boolean {
         s.stack.pop()
         return true
       }
-      if (p.char === 'scrap' && s.discard.length) return false
-      if (p.char === 'pickpocket' && s.players.some((q) => q.id !== p.id && q.alive && q.hand.length)) return false
-      s.stack.pop()
-      const got = draw(s, p, 2)
-      cue(s, 'draw')
-      if (p.char === 'redblack' && got[1]) {
-        say(s, `${p.name} lật ${cardText(got[1])}${isRed(got[1]) ? ', rút thêm 1 lá.' : '.'}`)
-        if (isRed(got[1])) draw(s, p, 1)
-      }
-      return true
+      return false
     }
     case 'play':
       return p.alive ? false : goNext(s, t.p)
@@ -221,7 +213,7 @@ function step(s: State, t: Task): boolean {
       if (!p.alive || t.need <= 0) { s.stack.pop(); return true }
       if (t.barrels > 0) {
         t.barrels--
-        s.stack.push({ t: 'check', p: t.p, why: 'barrel' })
+        judge(s, t.p, 'barrel')
         return true
       }
       if (p.hand.length) return false
@@ -247,18 +239,64 @@ function step(s: State, t: Task): boolean {
       s.stack.pop()
       die(s, p, t.src)
       return true
-    case 'check': {
-      if (t.cards) return false
-      const c = take(s)
-      if (p.char === 'lucky' && c) {
-        const d = take(s)
-        if (d) { t.cards = [c, d]; return false }
-      }
-      s.stack.pop()
-      if (c) s.discard.push(c)
-      resolveCheck(s, p, t.why, c)
-      return true
-    }
+    case 'check':
+      return false
+  }
+}
+
+/** Rút bài đầu lượt theo cách thường. */
+function plainDraw(s: State, p: Player) {
+  const got = draw(s, p, 2)
+  cue(s, 'draw', { b: p.id, x: got.length })
+  if (p.char === 'redblack' && got[1]) {
+    const more = isRed(got[1])
+    say(s, `${p.name} lật ${cardText(got[1])}${more ? ', rút thêm 1 lá.' : '.'}`)
+    if (more) { draw(s, p, 1); cue(s, 'draw', { b: p.id, x: 1 }) }
+  }
+}
+
+/* ---------- lật bài phán xét: chờ → lật → cho xem → áp dụng ---------- */
+type Check = Extract<Task, { t: 'check' }>
+function judge(s: State, p: number, why: Check['why']) {
+  s.stack.push({ t: 'check', p, why })
+  cue(s, 'suspense', { b: p, k: why })
+}
+const isGood = (why: Check['why'], c: Card) => (why === 'dynamite' ? !(c.suit === 'S' && c.rank <= 9) : c.suit === 'H')
+function flip(s: State, t: Check) {
+  const c = take(s)
+  if (!c) { s.stack.pop(); resolveCheck(s, s.players[t.p], t.why, undefined); return }
+  if (s.players[t.p].char === 'lucky') {
+    const d = take(s)
+    if (d) { t.cards = [c, d]; cue(s, 'flip', { b: t.p }); return }
+  }
+  reveal(s, t, c)
+}
+function reveal(s: State, t: Check, c: Card) {
+  delete t.cards
+  t.shown = c
+  t.good = isGood(t.why, c)
+  cue(s, 'flip', { b: t.p })
+  cue(s, t.good ? 'good' : 'bad', { b: t.p, k: t.why })
+}
+
+/** Hết nhịp nghỉ (xem `beatOf`): đi tiếp một bước mà không cần ai bấm. */
+export function tick(prev: State): State {
+  const beat = beatOf(prev)
+  if (!beat) return prev
+  const s = structuredClone(prev)
+  advance(s, beat)
+  run(s)
+  return s
+}
+function advance(s: State, beat: NonNullable<ReturnType<typeof beatOf>>) {
+  const t = s.stack.at(-1)!
+  const p = s.players[t.p]
+  if (beat === 'draw') { s.stack.pop(); plainDraw(s, p) }
+  else if (t.t === 'check') {
+    if (beat === 'flip') { flip(s, t); return }
+    s.stack.pop()
+    s.discard.push(t.shown!)
+    resolveCheck(s, p, t.why, t.shown)
   }
 }
 
@@ -266,25 +304,25 @@ function resolveCheck(s: State, p: Player, why: 'dynamite' | 'jail' | 'barrel', 
   const shown = c ? `${rankText(c.rank)}${SUIT[c.suit]}` : 'không có bài'
   if (why === 'barrel') {
     const ok = c?.suit === 'H'
-    say(s, `${p.name} núp Barrel, lật ${shown}: ${ok ? 'né được!' : 'trượt.'}`, ok ? 'barrel' : 'flip')
+    say(s, `${p.name} núp Barrel, lật ${shown}: ${ok ? 'né được!' : 'trượt.'}`, ok ? 'barrel' : undefined, { b: p.id })
     const r = s.stack.at(-1)
     if (ok && r?.t === 'respond') r.need--
   } else if (why === 'jail') {
     s.discard.push(removeFrom(p.table, p.table.find((x) => x.kind === 'jail')!.id))
     const ok = c?.suit === 'H'
-    say(s, `${p.name} trong Jail, lật ${shown}: ${ok ? 'vượt ngục!' : 'mất lượt.'}`, ok ? 'free' : 'jail')
+    say(s, `${p.name} trong Jail, lật ${shown}: ${ok ? 'vượt ngục!' : 'mất lượt.'}`, ok ? 'free' : 'jail', { b: p.id })
     if (!ok) goNext(s, p.id)
   } else {
     const dyn = removeFrom(p.table, p.table.find((x) => x.kind === 'dynamite')!.id)
     const boom = !!c && c.suit === 'S' && c.rank <= 9
     if (boom) {
       s.discard.push(dyn)
-      say(s, `${p.name} lật ${shown}: Dynamite phát nổ!`, 'boom')
+      say(s, `${p.name} lật ${shown}: Dynamite phát nổ!`, 'boom', { b: p.id })
       damage(s, p, 3, null)
     } else {
       const q = s.players[nextAlive(s, p.id)]
       q.table.push(dyn)
-      say(s, `${p.name} lật ${shown}: an toàn, chuyền Dynamite cho ${q.name}.`, 'fuse')
+      say(s, `${p.name} lật ${shown}: an toàn, chuyền Dynamite cho ${q.name}.`, 'fuse', { a: p.id, b: q.id })
     }
   }
 }
@@ -310,13 +348,20 @@ export function apply(prev: State, pid: number, act: Action): State {
   const t = s.stack.at(-1)!
   const bad = () => fail('Hành động không hợp lệ lúc này.')
 
+  if (act.a === 'go') {
+    const beat = beatOf(s)
+    if (beat !== 'draw' && beat !== 'flip') return bad()
+    advance(s, beat)
+    run(s)
+    return s
+  }
   if (act.a === 'heal') {
     if (p.char !== 'healer' || (t.t !== 'play' && t.t !== 'dying')) bad()
     if (p.hp >= p.maxHp) fail('Máu đang đầy.')
     if (act.cards.length !== 2 || act.cards[0] === act.cards[1]) fail('Chọn đúng 2 lá để bỏ.')
     for (const id of act.cards) s.discard.push(removeFrom(p.hand, id))
     p.hp++
-    say(s, `${p.name} bỏ 2 lá, hồi 1 máu.`, 'beer')
+    say(s, `${p.name} bỏ 2 lá, hồi 1 máu.`, 'beer', { b: p.id, x: 1 })
     run(s)
     return s
   }
@@ -326,23 +371,25 @@ export function apply(prev: State, pid: number, act: Action): State {
       if (p.char === 'seer') {
         if (act.a !== 'keep' || act.cards.length !== 2 || act.cards[0] === act.cards[1]) return fail('Chọn 2 lá để giữ.')
         for (const id of act.cards) p.hand.push(removeFrom(t.cards!, id))
-        cue(s, 'draw')
+        cue(s, 'draw', { b: pid, x: 2 })
         s.deck.push(...t.cards!)
       } else {
         if (act.a !== 'draw') return bad()
-        if (act.from === 'deck') { draw(s, p, 2); cue(s, 'draw') }
+        if (act.from === 'deck') plainDraw(s, p)
         else if (act.from === 'discard') {
           if (p.char !== 'scrap' || !s.discard.length) return bad()
           const c = s.discard.pop()!
           p.hand.push(c)
-          say(s, `${p.name} nhặt ${cardText(c)} từ bài bỏ.`, 'draw')
+          say(s, `${p.name} nhặt ${cardText(c)} từ bài bỏ.`)
           draw(s, p, 1)
+          cue(s, 'draw', { b: pid, x: 2 })
         } else {
           const q = s.players[act.from]
           if (p.char !== 'pickpocket' || !q?.alive || q.id === pid || !q.hand.length) return bad()
           p.hand.push(q.hand.splice(Math.floor(rand(s) * q.hand.length), 1)[0])
-          say(s, `${p.name} móc túi ${q.name} 1 lá.`, 'panic')
+          say(s, `${p.name} móc túi ${q.name} 1 lá.`, 'panic', { a: pid, b: q.id })
           draw(s, p, 1)
+          cue(s, 'draw', { b: pid, x: 1 })
         }
       }
       s.stack.pop()
@@ -358,7 +405,7 @@ export function apply(prev: State, pid: number, act: Action): State {
       const n = p.hand.length - p.hp
       if (act.cards.length !== n || new Set(act.cards).size !== n) return fail(`Phải bỏ đúng ${n} lá.`)
       for (const id of act.cards) s.discard.push(removeFrom(p.hand, id))
-      say(s, `${p.name} bỏ ${n} lá.`, 'discard')
+      say(s, `${p.name} bỏ ${n} lá.`, 'discard', { a: pid, x: n })
       break
     }
     case 'respond':
@@ -368,7 +415,7 @@ export function apply(prev: State, pid: number, act: Action): State {
         if (!(t.kind === 'ambush' ? isShot(p, c) : isDodge(p, c))) return fail('Lá này không đỡ được.')
         s.discard.push(removeFrom(p.hand, c.id))
         t.need--
-        say(s, `${p.name} đỡ bằng ${CARDS[c.kind].name}${t.need > 0 ? ' Cần thêm 1 lá nữa.' : ''}`, t.kind === 'ambush' ? 'shot' : 'dodge')
+        say(s, `${p.name} đỡ bằng ${CARDS[c.kind].name}${t.need > 0 ? ' Cần thêm 1 lá nữa.' : ''}`, t.kind === 'ambush' ? 'shot' : 'dodge', t.kind === 'ambush' ? { a: pid } : { a: t.src, b: pid })
       } else bad()
       break
     case 'duel':
@@ -377,7 +424,7 @@ export function apply(prev: State, pid: number, act: Action): State {
         const c = cardIn(p, act.card)
         if (!isShot(p, c)) return fail('Duel phải dùng lá Bang!')
         s.discard.push(removeFrom(p.hand, c.id))
-        say(s, `${p.name} bỏ Bang! trong trận Duel.`, 'shot')
+        say(s, `${p.name} bỏ Bang! trong trận Duel.`, 'shot', { a: t.p, b: t.other })
         ;[t.p, t.other] = [t.other, t.p]
       } else bad()
       break
@@ -386,7 +433,7 @@ export function apply(prev: State, pid: number, act: Action): State {
       const c = removeFrom(t.cards, act.card)
       p.hand.push(c)
       t.order.shift()
-      say(s, `${p.name} lấy ${cardText(c)}.`, 'draw')
+      say(s, `${p.name} lấy ${cardText(c)}.`, 'draw', { b: pid, x: 1 })
       break
     }
     case 'dying':
@@ -396,15 +443,15 @@ export function apply(prev: State, pid: number, act: Action): State {
         if (c.kind !== 'beer' || alive(s).length <= 2) return fail('Lúc này chỉ Beer mới cứu được.')
         s.discard.push(removeFrom(p.hand, c.id))
         p.hp++
-        say(s, `${p.name} uống Beer cứu mạng.`, 'beer')
+        say(s, `${p.name} uống Beer cứu mạng.`, 'beer', { b: pid, x: 1 })
       } else bad()
       break
     case 'check': {
       if (act.a !== 'choose') return bad()
-      const c = removeFrom(t.cards!, act.card)
-      s.stack.pop()
-      s.discard.push(...t.cards!, c)
-      resolveCheck(s, p, t.why, c)
+      if (!t.cards) return bad()
+      const c = removeFrom(t.cards, act.card)
+      s.discard.push(...t.cards)
+      reveal(s, t, c)
       break
     }
     default: bad()
@@ -437,37 +484,37 @@ function playCard(s: State, p: Player, act: Extract<Action, { a: 'play' }>) {
   if (q) hostile(s, p.id, q.id)
 
   // Trang bị nằm lại trên bàn
-  if (c.kind === 'jail') { q!.table.push(c); say(s, `${p.name} nhốt ${q!.name} vào Jail.`, 'jail'); return }
+  if (c.kind === 'jail') { q!.table.push(c); say(s, `${p.name} nhốt ${q!.name} vào Jail.`, 'jail', { a: p.id, b: q!.id, k: 'jail' }); return }
   if (info.group === 'gear' || info.group === 'gun') {
     const old = info.group === 'gun' ? gunOf(p) : undefined
     if (old) s.discard.push(removeFrom(p.table, old.id))
     p.table.push(c)
-    say(s, `${p.name} trang bị ${info.name}.`, info.group === 'gun' ? 'gun' : ({ barrel: 'barrel', mustang: 'horse', dynamite: 'fuse' } as Partial<Record<string, Cue>>)[c.kind] ?? 'gear')
+    say(s, `${p.name} trang bị ${info.name}.`, info.group === 'gun' ? 'gun' : ({ barrel: 'barrel', mustang: 'horse', dynamite: 'fuse' } as Partial<Record<string, Cue>>)[c.kind] ?? 'gear', { a: p.id, b: p.id, k: c.kind })
     return
   }
   s.discard.push(c)
 
   if (isShot(p, c)) {
     if (!freeShots(p)) s.shots++
-    say(s, `${p.name} bắn ${q!.name}!`, 'shot')
+    say(s, `${p.name} bắn ${q!.name}!`, 'shot', { a: p.id, b: q!.id })
     s.stack.push(shotAt(q!, p.id, 'bang', p.char === 'double' ? 2 : 1))
     return
   }
   switch (c.kind) {
     case 'beer':
       p.hp++
-      say(s, `${p.name} uống Beer, hồi 1 máu.`, 'beer')
+      say(s, `${p.name} uống Beer, hồi 1 máu.`, 'beer', { b: p.id, x: 1 })
       break
     case 'saloon':
       for (const x of alive(s)) x.hp = Math.min(x.maxHp, x.hp + 1)
-      say(s, `${p.name} mở Saloon, cả bàn hồi 1 máu.`, 'saloon')
+      say(s, `${p.name} mở Saloon, cả bàn hồi 1 máu.`, 'saloon', { a: p.id })
       break
-    case 'stage': draw(s, p, 2); say(s, `${p.name} dùng Stagecoach, rút 2 lá.`, 'horse'); break
-    case 'train': draw(s, p, 3); say(s, `${p.name} chặn Wells Fargo, rút 3 lá.`, 'train'); break
+    case 'stage': draw(s, p, 2); say(s, `${p.name} dùng Stagecoach, rút 2 lá.`, 'horse', { a: p.id, k: 'stage', x: 2 }); break
+    case 'train': draw(s, p, 3); say(s, `${p.name} chặn Wells Fargo, rút 3 lá.`, 'train', { a: p.id, k: 'train', x: 3 }); break
     case 'store': {
       const order = [p.id, ...othersFrom(s, p.id)]
       const cards = order.map(() => take(s)).filter((x): x is Card => !!x)
-      say(s, `${p.name} mở General Store.`, 'store')
+      say(s, `${p.name} mở General Store.`, 'store', { a: p.id })
       s.stack.push({ t: 'store', p: p.id, cards, order })
       break
     }
@@ -478,18 +525,18 @@ function playCard(s: State, p: Player, act: Extract<Action, { a: 'play' }>) {
         ? q!.hand.splice(Math.floor(rand(s) * q!.hand.length), 1)[0]
         : removeFrom(q!.table, act.pick as number)
       const what = fromHand ? '1 lá trên tay' : CARDS[got.kind].name
-      if (c.kind === 'panic') { p.hand.push(got); say(s, `${p.name} dùng Panic! lấy ${what} của ${q!.name}.`, 'panic') }
-      else { s.discard.push(got); say(s, `${p.name} dùng Cat Balou bỏ ${fromHand ? cardText(got) : what} của ${q!.name}.`, 'cat') }
+      if (c.kind === 'panic') { p.hand.push(got); say(s, `${p.name} dùng Panic! lấy ${what} của ${q!.name}.`, 'panic', { a: p.id, b: q!.id }) }
+      else { s.discard.push(got); say(s, `${p.name} dùng Cat Balou bỏ ${fromHand ? cardText(got) : what} của ${q!.name}.`, 'cat', { a: p.id, b: q!.id }) }
       break
     }
     case 'duel':
-      say(s, `${p.name} thách ${q!.name} đấu Duel.`, 'duel')
+      say(s, `${p.name} thách ${q!.name} đấu Duel.`, 'duel', { a: p.id, b: q!.id })
       s.stack.push({ t: 'duel', p: q!.id, other: p.id, starter: p.id })
       break
     case 'gatling':
     case 'ambush': {
       const kind = c.kind
-      say(s, kind === 'gatling' ? `${p.name} xả Gatling vào cả bàn!` : `${p.name} đánh Indians! vào cả bàn.`, kind === 'gatling' ? 'gatling' : 'indians')
+      say(s, kind === 'gatling' ? `${p.name} xả Gatling vào cả bàn!` : `${p.name} đánh Indians! vào cả bàn.`, kind === 'gatling' ? 'gatling' : 'indians', { a: p.id })
       for (const id of othersFrom(s, p.id).reverse()) {
         s.stack.push(kind === 'gatling' ? shotAt(s.players[id], p.id, kind, 1)
           : { t: 'respond', p: id, src: p.id, kind, need: 1, barrels: 0 })

@@ -27,11 +27,11 @@ export const CARDS: Record<Kind, CardInfo> = {
   gun5: { name: 'Winchester', group: 'gun', range: 5, text: 'Súng tầm 5.' },
 }
 
-export const ROLES: Record<Role, { name: string; goal: string }> = {
-  sheriff: { name: 'Cảnh sát trưởng', goal: 'Diệt hết Cướp và Kẻ phản bội.' },
-  deputy: { name: 'Phó cảnh sát', goal: 'Bảo vệ Cảnh sát trưởng, thắng cùng phe với họ.' },
-  outlaw: { name: 'Cướp', goal: 'Hạ Cảnh sát trưởng.' },
-  renegade: { name: 'Kẻ phản bội', goal: 'Là người cuối cùng sống sót, hạ Cảnh sát trưởng sau cùng.' },
+export const ROLES: Record<Role, { name: string; goal: string; tip: string }> = {
+  sheriff: { name: 'Cảnh sát trưởng', goal: 'Diệt hết Cướp và Kẻ phản bội.', tip: 'Ai cũng biết bạn là ai. Để ý người bắn mình để tìm kẻ địch, và đừng bắn bừa kẻo trúng Phó cảnh sát.' },
+  deputy: { name: 'Phó cảnh sát', goal: 'Bảo vệ Cảnh sát trưởng, thắng cùng phe với họ.', tip: 'Đánh những ai tấn công Cảnh sát trưởng. Đừng để Cảnh sát trưởng hiểu lầm mình là Cướp.' },
+  outlaw: { name: 'Cướp', goal: 'Hạ Cảnh sát trưởng.', tip: 'Dồn sức vào Cảnh sát trưởng. Còn xa quá thì tìm súng tầm xa hoặc phá đồ của họ trước. Ai cũng bắn Cảnh sát trưởng thì nhiều khả năng là đồng bọn.' },
+  renegade: { name: 'Kẻ phản bội', goal: 'Là người cuối cùng sống sót, hạ Cảnh sát trưởng sau cùng.', tip: 'Giữ thế cân bằng: giúp bên yếu, đừng để Cảnh sát trưởng gục sớm vì khi đó phe Cướp thắng.' },
 }
 
 export const ROLE_SETS: Record<number, Role[]> = {

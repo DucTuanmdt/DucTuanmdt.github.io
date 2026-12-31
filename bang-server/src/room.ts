@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
-import { DEFAULT_SPEED, SPEEDS, botAct, botDelay } from './game/bot'
-import { RuleError, apply, newGame } from './game/engine'
-import { viewFor, waitingFor } from './game/rules'
+import { DEFAULT_SPEED, SPEEDS, beatMs, botAct, botDelay } from './game/bot'
+import { RuleError, apply, newGame, tick } from './game/engine'
+import { beatOf, viewFor, waitingFor } from './game/rules'
 import type { Action, State } from './game/types'
 import { DEFAULT_TIMER, MAX_MISS, OFFLINE_S, PICK_S, REACT_S, TIMERS, TURN_S } from './game/timing'
 import type { Env } from './index'
@@ -10,6 +10,7 @@ interface Seat {
   token: string
   name: string
   bot: boolean
+  avatar?: number
   /** Bot đang đánh thay vì người này vắng mặt */
   away?: boolean
   /** Số lần hết giờ liên tiếp */
@@ -19,10 +20,14 @@ interface Seat {
 interface Clock { key: string; step: number; end: number; total: number }
 interface Data { code: string; owner: string; seats: Seat[]; game: State | null; step: number; touched: number; speed?: number; timer?: number; clock?: Clock | null }
 type FromClient =
-  | { t: 'hello'; token: string; name: string }
+  | { t: 'hello'; token: string; name: string; avatar?: number } | { t: 'avatar'; i: number }
   | { t: 'act'; act: Action; step: number }
   | { t: 'bot' } | { t: 'kick'; i: number } | { t: 'start' } | { t: 'lobby' } | { t: 'nudge' } | { t: 'speed'; i: number } | { t: 'timer'; i: number } | { t: 'back' } | { t: 'bye' }
 
+const AVATARS = 12
+const okAvatar = (i: unknown): i is number => Number.isInteger(i) && (i as number) >= 0 && (i as number) < AVATARS
+/** Bot nhận con vật chưa ai chọn */
+const freeAvatar = (seats: Seat[]) => { for (let i = random(AVATARS), k = 0; k < AVATARS; k++, i = (i + 5) % AVATARS) if (!seats.some((s) => s.avatar === i)) return i; return 0 }
 const MAX_SEATS = 7
 const MAX_SOCKETS = 14
 const MAX_BYTES = 4096
@@ -87,7 +92,7 @@ export class Room extends DurableObject<Env> {
     try { m = JSON.parse(raw) as FromClient } catch { return }
     const d = this.data
     if (!d) { this.reject(ws, 'Không tìm thấy phòng này. Kiểm tra lại mã, hoặc tạo phòng mới.'); return }
-    if (m?.t === 'hello') { await this.join(ws, String(m.token), cleanName(m.name)); return }
+    if (m?.t === 'hello') { await this.join(ws, String(m.token), cleanName(m.name), m.avatar); return }
 
     const token = this.tokenOf(ws)
     const me = token ? d.seats.findIndex((s) => s.token === token) : -1
@@ -100,6 +105,10 @@ export class Room extends DurableObject<Env> {
       const done = d.game.phase === 'pick' ? !!d.game.players[me].char : m.step !== d.step
       if (done) this.snap(me)
       else await this.perform(me, m.act, no, true)
+      return
+    }
+    if (m.t === 'avatar') {
+      if (okAvatar(m.i)) { d.seats[me].avatar = m.i; await this.sync() }
       return
     }
     if (m.t === 'back') {
@@ -120,7 +129,7 @@ export class Room extends DurableObject<Env> {
     if (me !== this.hostIndex()) return
     if (m.t === 'bot' && !d.game && d.seats.length < MAX_SEATS) {
       const base = BOT_NAMES.find((n) => !d.seats.some((s) => s.name === `${n} (bot)`)) ?? 'Bot'
-      d.seats.push({ token: `bot-${crypto.randomUUID()}`, name: `${base} (bot)`, bot: true })
+      d.seats.push({ token: `bot-${crypto.randomUUID()}`, name: `${base} (bot)`, bot: true, avatar: freeAvatar(d.seats) })
     } else if (m.t === 'kick' && !d.game && Number.isInteger(m.i) && m.i !== me && d.seats[m.i]) {
       const [s] = d.seats.splice(m.i, 1)
       const other = this.socketOf(s.token)
@@ -156,7 +165,7 @@ export class Room extends DurableObject<Env> {
     if (this.data && token && !this.socketOf(token, ws)) await this.sync(ws)
   }
 
-  private async join(ws: WebSocket, token: string, name: string) {
+  private async join(ws: WebSocket, token: string, name: string, avatar?: unknown) {
     const d = this.data!
     if (!/^[\w-]{16,64}$/.test(token) || token.startsWith('bot-')) return
     let s = d.seats.find((x) => x.token === token)
@@ -174,6 +183,7 @@ export class Room extends DurableObject<Env> {
     if (old) { old.serializeAttachment(''); try { old.close(4001, 'replaced') } catch { /* đã đóng */ } }
     if (!d.owner || d.owner === s.token) d.owner = token
     s.token = token
+    if (okAvatar(avatar)) s.avatar = avatar
     this.present(s)
     ws.serializeAttachment(token)
     await this.sync()
@@ -212,7 +222,7 @@ export class Room extends DurableObject<Env> {
         code: d.code, me, host: this.hostIndex(gone), rev: d.touched, step: d.step, speed: d.speed ?? DEFAULT_SPEED, timer: d.timer ?? DEFAULT_TIMER,
         // Gửi số giây còn lại chứ không gửi giờ kết thúc, vì đồng hồ mỗi máy có thể lệch nhau
         left: d.clock ? Math.max(0, d.clock.end - Date.now()) : null, total: d.clock?.total,
-        seats: d.seats.map((s) => ({ name: s.name, bot: s.bot, online: s.bot || !!this.socketOf(s.token, gone), away: !!s.away })),
+        seats: d.seats.map((s) => ({ name: s.name, avatar: s.avatar, bot: s.bot, online: s.bot || !!this.socketOf(s.token, gone), away: !!s.away })),
         view: d.game && viewFor(d.game, me),
       },
     })
@@ -244,7 +254,7 @@ export class Room extends DurableObject<Env> {
     const d = this.data!
     const timer = d.timer ?? DEFAULT_TIMER
     const wait = d.game ? waitingFor(d.game) : []
-    if (!timer || !wait.length || !this.watched(gone) || this.botTurn() !== undefined && d.game!.phase !== 'pick') { d.clock = null; return }
+    if (!timer || !wait.length || beatOf(d.game!) || !this.watched(gone) || this.botTurn() !== undefined && d.game!.phase !== 'pick') { d.clock = null; return }
     const ms = (sec: number) => sec * 1000 * Number(this.env.TIME_SCALE ?? 1)
     const now = Date.now()
     if (d.game!.phase === 'pick') {
@@ -267,6 +277,11 @@ export class Room extends DurableObject<Env> {
   private delay(gone?: WebSocket) {
     const d = this.data!
     if (!this.watched(gone)) return IDLE_MS
+    const beat = d.game && beatOf(d.game)
+    if (beat) {
+      const s = d.seats[waitingFor(d.game!)[0]]
+      return beatMs(beat, !!s && !s.bot && !s.away && !!this.socketOf(s.token, gone), d.speed) * Number(this.env.TIME_SCALE ?? 1)
+    }
     if (this.botTurn() !== undefined) return botDelay(d.game!, d.speed)
     return d.clock ? Math.max(0, d.clock.end + GRACE_MS - Date.now()) : IDLE_MS
   }
@@ -274,6 +289,12 @@ export class Room extends DurableObject<Env> {
     const d = this.data
     if (!d) return
     const watched = this.watched()
+    if (watched && d.game && beatOf(d.game)) {
+      d.game = tick(d.game)
+      d.step++
+      await this.sync()
+      return
+    }
     let i = watched ? this.botTurn() : undefined
     if (i === undefined && watched && d.game && d.clock && Date.now() >= d.clock.end) {
       // Hết giờ
