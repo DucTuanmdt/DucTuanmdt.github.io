@@ -28,10 +28,27 @@ export function newGame(names: string[], opt: Options, rng: Rng): State {
 }
 
 /** Thêm người vào bàn chơi tự do; họ được chia bài từ ván sau. */
-export function addPlayer(old: State, name: string): State {
+export function addPlayer(old: State, name: string, at = old.players.length): State {
   const s = structuredClone(old)
-  s.players.push(seat(s.players.length, name, s.opt))
+  // `at` là ghế của người đã bị mời ra, khi bàn hết chỗ
+  s.players[at] = seat(at, name, s.opt)
   say(s, `${name} vào bàn với ${money(s.opt.chips)} chip.`)
+  return s
+}
+
+/** Trưởng phòng mời một người ra giữa buổi. Đang cầm bài thì coi như fold; đã all-in thì ván này vẫn tính. */
+export function kick(old: State, id: number): State {
+  const s = structuredClone(old)
+  const p = s.players[id]
+  if (s.phase !== 'play' || p.out || p.place !== null) return s
+  p.out = true
+  say(s, `${p.name} bị mời ra khỏi bàn.`)
+  const betting = s.beat === null || s.beat === 'deal' || s.beat === 'street'
+  if (p.status !== 'in' || s.runout || !betting) return s
+  p.status = 'fold'; p.last = { k: 'fold', x: 0 }
+  cue(s, 'fold', { a: id })
+  if (live(s).length === 1 || s.turn === id) advance(s, id)
+  else if (s.turn !== null && !needsToAct(s, s.players[s.turn])) advance(s, s.turn)
   return s
 }
 
@@ -49,7 +66,7 @@ function startHand(s: State, rng: Rng) {
   const bb = blindAt(s.opt, level)
   const up = s.hand > 1 && bb > s.bb
   s.level = level; s.bb = bb; s.sb = bb / 2
-  s.board = []; s.wins = []; s.runout = false; s.deck = shuffled(rng)
+  s.board = []; s.wins = []; s.runout = false; s.aggr = null; s.deck = shuffled(rng)
   for (const p of s.players) Object.assign(p, { bet: 0, total: 0, cards: [], acted: false, shown: false, last: null, start: p.chips, status: eligible(p) ? 'in' : 'out' })
 
   // Big blind luôn chuyển sang người kế tiếp còn chơi, nên không ai phải trả hai ván liền hoặc trốn được blind.
@@ -110,7 +127,7 @@ export function apply(old: State, id: number, a: Action): State {
       // Raise đủ mức thì mọi người được hành động lại từ đầu; all-in thiếu mức thì không
       if (by >= s.minRaise) { s.minRaise = by; for (const q of s.players) q.acted = false }
       p.acted = true
-      s.bet = p.bet
+      s.bet = p.bet; s.aggr = id
       const all = p.status === 'allin'
       p.last = { k: all ? 'allin' : opening ? 'bet' : 'raise', x: p.bet }
       say(s, all ? `${p.name} all-in ${money(p.bet)}!` : opening ? `${p.name} bet ${money(p.bet)}.` : `${p.name} raise lên ${money(p.bet)}.`)
@@ -125,7 +142,7 @@ export function apply(old: State, id: number, a: Action): State {
 
 /** Tìm người kế tiếp phải quyết định, hoặc khép vòng cược. */
 function advance(s: State, from: number) {
-  s.turn = null
+  s.turn = null; s.beat = null
   if (live(s).length === 1) { giveBack(s); award(s); return }
   const next = nextAfter(s, from, (p) => needsToAct(s, p))
   if (next >= 0) s.turn = next
@@ -174,12 +191,29 @@ function collect(s: State) {
   giveBack(s)
   if (s.players.some((p) => p.bet > 0)) cue(s, 'collect', { who: s.players.filter((p) => p.bet > 0).map((p) => p.id) })
   for (const p of s.players) { p.bet = 0; p.acted = false; if (p.status === 'in') p.last = null }
-  s.bet = 0; s.minRaise = s.bb
+  s.bet = 0; s.minRaise = s.bb; s.aggr = null
 }
 function reveal(s: State) {
   const who = live(s).filter((p) => !p.shown)
   for (const p of who) p.shown = true
   if (who.length) cue(s, 'reveal', { who: who.map((p) => p.id), big: s.runout })
+}
+
+/**
+ * Lật bài so theo luật TDA. Có người all-in thì mọi tay bài đều phải lật. Không thì người cược cuối ở river lật trước
+ * (không ai cược thì người gần dealer nhất), những người sau thua tay đang dẫn đầu được úp bài bỏ.
+ */
+function showdown(s: State, aggr: number | null) {
+  const alive = live(s)
+  if (s.opt.reveal || s.runout || alive.some((p) => p.status === 'allin')) { reveal(s); return }
+  const from = alive.some((p) => p.id === aggr) ? aggr! : nextAfter(s, s.dealer, (p) => p.status === 'in')
+  const n = s.players.length, who: number[] = []
+  let top = -1
+  for (const p of [...alive].sort((a, b) => ((a.id - from + n) % n) - ((b.id - from + n) % n))) {
+    const x = score([...p.cards, ...s.board])
+    if (x >= top) { top = x; p.shown = true; who.push(p.id) } else say(s, `${p.name} úp bài, không lật.`)
+  }
+  cue(s, 'reveal', { who })
 }
 
 /** Trả từng pot cho bộ bài mạnh nhất trong số người có phần ở pot đó. */
@@ -234,9 +268,10 @@ export function tick(old: State, rng: Rng): State {
 }
 
 function street(s: State) {
+  const aggr = s.aggr ?? null
   collect(s)
   const deciding = live(s).filter((p) => p.status === 'in').length
-  if (s.board.length === 5) { reveal(s); s.beat = 'show'; return }
+  if (s.board.length === 5) { showdown(s, aggr); s.beat = 'show'; return }
   if (deciding < 2 && !s.runout) {
     // Không còn ai cược được nữa: lật bài tẩy trước, rồi mới lật nốt các lá chung
     s.runout = true
@@ -255,17 +290,17 @@ function street(s: State) {
 
 function settle(s: State, rng: Rng) {
   const tour = s.opt.mode === 'tour'
-  const broke = s.players.filter((p) => dealt(p) && p.chips === 0).sort((a, b) => a.start - b.start)
+  const broke = s.players.filter((p) => p.place === null && (p.out || (dealt(p) && p.chips === 0))).sort((a, b) => Number(!!b.out) - Number(!!a.out) || a.start - b.start)
   if (tour) {
     // Cùng bị loại một ván: ai vào ván với nhiều chip hơn thì hạng cao hơn
     let left = s.players.filter((p) => p.place === null).length
-    for (const p of broke) { p.place = left--; say(s, `${p.name} hết chip, dừng ở hạng ${p.place}.`) }
+    for (const p of broke) { p.place = left--; say(s, p.out ? `${p.name} dừng ở hạng ${p.place}.` : `${p.name} hết chip, dừng ở hạng ${p.place}.`) }
   }
   const standing = s.players.filter((p) => p.place === null)
   if (s.finish || (tour && standing.length === 1)) {
     standing.sort((a, b) => b.chips - a.chips).forEach((p, i) => { if (tour) p.place = i + 1 })
     s.phase = 'over'; s.beat = null; s.turn = null
-    say(s, tour ? `${standing[0].name} vô địch!` : 'Buổi chơi kết thúc.')
+    say(s, tour && standing[0] ? `${standing[0].name} vô địch!` : 'Buổi chơi kết thúc.')
     return
   }
   if (canDeal(s)) startHand(s, rng)

@@ -28,6 +28,8 @@ export interface Player {
   bought: number
   /** Chip lúc bắt đầu ván, để xếp hạng khi nhiều người cùng bị loại */
   start: number
+  /** Bị mời ra: không được chia bài nữa */
+  out?: boolean
   /** Giải đấu: hạng khi bị loại */
   place: number | null
 }
@@ -47,7 +49,7 @@ export type Cue =
 /** `a` người gây ra, `x` số chip hoặc số thứ tự, `big` khoảnh khắc lớn (all-in lật bài, bài rất mạnh) */
 export interface CueEvent { n: number; c: Cue; a?: number; x?: number; big?: boolean; who?: number[] }
 
-export interface Options { mode: Mode; chips: number; bb: number; /** Giải đấu: bao nhiêu ván thì tăng blind */ pace: number }
+export interface Options { mode: Mode; chips: number; bb: number; /** Giải đấu: bao nhiêu ván thì tăng blind */ pace: number; /** Tới showdown thì lật cả bài người thua */ reveal?: boolean }
 
 export interface State {
   opt: Options
@@ -69,6 +71,8 @@ export interface State {
   bet: number
   /** Mức raise tối thiểu tính thêm vào `bet` */
   minRaise: number
+  /** Người bet hoặc raise cuối cùng của vòng này, phải lật bài trước ở showdown */
+  aggr?: number | null
   /** Mọi người đã all-in: lật bài và chia nốt các lá chung */
   runout: boolean
   wins: Win[]

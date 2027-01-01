@@ -14,10 +14,10 @@ export const STACKS = [500, 1000, 2000, 5000]
 export const BLINDS = [10, 20, 50, 100]
 export const PACES = [{ name: 'Chậm', hands: 12 }, { name: 'Vừa', hands: 8 }, { name: 'Nhanh', hands: 5 }]
 /** Chỉ số vào các bảng trên */
-export interface Picks { mode: number; chips: number; blind: number; pace: number }
-export const DEFAULT_PICKS: Picks = { mode: 0, chips: 1, blind: 0, pace: 1 }
-export const LIMITS: Record<keyof Picks, number> = { mode: MODES.length, chips: STACKS.length, blind: BLINDS.length, pace: PACES.length }
-export const optionsOf = (p: Picks): Options => ({ mode: MODES[p.mode].id, chips: STACKS[p.chips], bb: BLINDS[p.blind], pace: PACES[p.pace].hands })
+export interface Picks { mode: number; chips: number; blind: number; pace: number; /** 1 = tự lật cả bài người thua */ reveal: number }
+export const DEFAULT_PICKS: Picks = { mode: 0, chips: 1, blind: 0, pace: 1, reveal: 0 }
+export const LIMITS: Record<keyof Picks, number> = { mode: MODES.length, chips: STACKS.length, blind: BLINDS.length, pace: PACES.length, reveal: 2 }
+export const optionsOf = (p: Picks): Options => ({ mode: MODES[p.mode].id, chips: STACKS[p.chips], bb: BLINDS[p.blind], pace: PACES[p.pace].hands, reveal: p.reveal === 1 })
 
 const STEPS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 100, 150, 200, 300, 400, 600, 800, 1000]
 export const blindAt = (o: Options, level: number) => o.bb * STEPS[Math.min(level, STEPS.length - 1)]
@@ -30,9 +30,11 @@ export const money = (x: number) => String(Math.round(x)).replace(/\B(?=(\d{3})+
 export const live = (s: State) => s.players.filter((p) => p.status === 'in' || p.status === 'allin')
 export const dealt = (p: Player) => p.status !== 'out'
 /** Được chia bài ở ván sau */
-export const eligible = (p: Player) => p.chips > 0 && !p.sit && p.place === null
+export const eligible = (p: Player) => p.chips > 0 && !p.sit && !p.out && p.place === null
 /** Đủ người để chia ván mới */
 export const canDeal = (s: State) => s.players.filter(eligible).length >= 2
+/** Ván vừa xong và sau đó là một ván mới, chứ không phải kết thúc hay chờ người */
+export const dealsNext = (s: State) => s.beat === 'end' && !s.finish && canDeal(s)
 /** Người kế tiếp theo chiều kim đồng hồ thoả điều kiện, tính từ sau `from`; quay đủ một vòng mà không có thì -1 */
 export function nextAfter(s: State, from: number, ok: (p: Player) => boolean): number {
   const n = s.players.length
